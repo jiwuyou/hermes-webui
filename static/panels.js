@@ -6146,6 +6146,74 @@ function editCurrentWorkspace(){
   _renderWorkspaceForm({ name: _currentWorkspaceDetail.name || '', path: _currentWorkspaceDetail.path || '', isEdit: true });
 }
 
+function _workspaceTreeEntriesHtml(entries){
+  const list=Array.isArray(entries)?entries:[];
+  if(!list.length) return '<div class="workspace-tree-empty">No child directories</div>';
+  return list.map(entry=>{
+    const path=String((entry&&entry.path)||'');
+    const name=String((entry&&entry.name)||path);
+    const readable=entry&&entry.readable!==false;
+    const hasChildren=!!(entry&&entry.has_children);
+    return `<div class="workspace-tree-node" data-tree-node-path="${esc(path)}">
+      <div class="workspace-tree-row ${readable?'':'workspace-tree-row-unreadable'}">
+        <button type="button" class="workspace-tree-expander" data-tree-expand="${esc(path)}" ${hasChildren?'':'disabled'} aria-label="Expand ${esc(name)}">${hasChildren?li('chevron-right',13):''}</button>
+        <button type="button" class="workspace-tree-select" data-tree-select="${esc(path)}" title="${esc(path)}">${esc(name)}</button>
+      </div>
+      <div class="workspace-tree-children" data-tree-children="${esc(path)}" hidden></div>
+    </div>`;
+  }).join('');
+}
+
+async function _loadWorkspaceTreePicker(){
+  const box=$('workspaceTreePicker');
+  if(!box) return;
+  box.innerHTML='<div class="workspace-tree-loading">Loading directories...</div>';
+  try{
+    const data=await api('/api/workspace/tree');
+    box.dataset.root=data.root||'';
+    box.innerHTML=`<div class="workspace-tree-root">
+      <button type="button" class="workspace-tree-root-btn" data-tree-select="${esc(data.path||data.root||'')}">${esc(data.path||data.root||'/root')}</button>
+    </div>
+    <div class="workspace-tree-list">${_workspaceTreeEntriesHtml(data.entries)}</div>`;
+    if(!box._workspaceTreeBound){
+      box._workspaceTreeBound=true;
+      box.addEventListener('click',_onWorkspaceTreeClick);
+    }
+  }catch(e){
+    box.innerHTML='<div class="workspace-tree-error">Could not load directories: '+esc(e.message||String(e))+'</div>';
+  }
+}
+
+async function _onWorkspaceTreeClick(e){
+  const select=e.target.closest('[data-tree-select]');
+  if(select){
+    const input=$('workspaceFormPath');
+    if(input){
+      input.value=select.dataset.treeSelect||'';
+      input.dispatchEvent(new Event('input',{bubbles:true}));
+    }
+    return;
+  }
+  const expand=e.target.closest('[data-tree-expand]');
+  if(!expand||expand.disabled) return;
+  const path=expand.dataset.treeExpand||'';
+  const node=expand.closest('.workspace-tree-node');
+  const childBox=node?node.querySelector('.workspace-tree-children'):null;
+  if(!childBox) return;
+  const isOpen=!childBox.hidden;
+  childBox.hidden=isOpen;
+  expand.classList.toggle('open',!isOpen);
+  if(isOpen||childBox.dataset.loaded==='1') return;
+  childBox.innerHTML='<div class="workspace-tree-loading">Loading...</div>';
+  try{
+    const data=await api('/api/workspace/tree?path='+encodeURIComponent(path));
+    childBox.innerHTML=_workspaceTreeEntriesHtml(data.entries);
+    childBox.dataset.loaded='1';
+  }catch(err){
+    childBox.innerHTML='<div class="workspace-tree-error">'+esc(err.message||String(err))+'</div>';
+  }
+}
+
 function _renderWorkspaceForm({ name, path, isEdit }){
   const title = $('workspaceDetailTitle');
   const body = $('workspaceDetailBody');
@@ -6170,6 +6238,7 @@ function _renderWorkspaceForm({ name, path, isEdit }){
             <div id="workspaceFormPathSuggestions" class="ws-suggestions" style="display:none"></div>
           </div>
           ${pathHint}
+          ${isEdit?'':`<div id="workspaceTreePicker" class="workspace-tree-picker" aria-label="Workspace directory tree"></div>`}
         </div>
         <div id="workspaceFormError" class="detail-form-error" style="display:none"></div>
       </form>
@@ -6178,6 +6247,7 @@ function _renderWorkspaceForm({ name, path, isEdit }){
   if (empty) empty.style.display = 'none';
   _setWorkspaceHeaderButtons(isEdit ? 'edit' : 'create');
   if (!isEdit) _wireWorkspaceFormPathSuggestions();
+  if (!isEdit) _loadWorkspaceTreePicker();
   const focus = isEdit ? $('workspaceFormName') : $('workspaceFormPath');
   if (focus) focus.focus();
 }
@@ -10661,6 +10731,183 @@ const _SELF_HOSTED_DEFAULT_BASE_URLS = Object.freeze({
   ollama: 'http://localhost:11434/v1',
   lmstudio: 'http://localhost:1234/v1',
 });
+let _customProviderModels = [];
+
+function _providerStatusMessage(kind,message){
+  const label={
+    network:'Network failed',
+    auth:'Authentication failed',
+    incompatible:'Model API incompatible',
+    security:'Blocked by security policy',
+    http:'Request failed',
+  }[kind]||'Request failed';
+  return `${label}: ${message||''}`.trim();
+}
+
+function _populateCustomProviderModelSelect(models, selected){
+  const sel=$('customProviderModel');
+  if(!sel) return;
+  sel.innerHTML='';
+  const empty=document.createElement('option');
+  empty.value='';
+  empty.textContent='Select model...';
+  sel.appendChild(empty);
+  for(const m of (Array.isArray(models)?models:[])){
+    const id=String((m&&m.id)||m||'').trim();
+    if(!id) continue;
+    const opt=document.createElement('option');
+    opt.value=id;
+    opt.textContent=String((m&&m.label)||id);
+    if(id===selected) opt.selected=true;
+    sel.appendChild(opt);
+  }
+}
+
+function _setCustomProviderStatus(text,type='muted'){
+  const el=$('customProviderStatus');
+  if(!el) return;
+  el.textContent=text||'';
+  el.className='custom-provider-status custom-provider-status-'+type;
+  el.style.display=text?'':'none';
+}
+
+function _buildCustomProviderConfigCard(){
+  const card=document.createElement('div');
+  card.className='provider-card custom-provider-card open';
+  card.innerHTML=`
+    <div class="provider-card-header custom-provider-header">
+      <div class="provider-card-info">
+        <div class="provider-card-name">Add OpenAI-compatible API</div>
+        <div class="provider-card-meta">Configure a third-party provider, fetch /v1/models, then save the selected model as the Hermes default.</div>
+      </div>
+    </div>
+    <div class="provider-card-body">
+      <div class="custom-provider-grid">
+        <label class="provider-card-field">
+          <span class="provider-card-label">API name</span>
+          <input id="customProviderName" class="provider-card-input" type="text" placeholder="DeepSeek / OpenRouter / Local API" autocomplete="off">
+        </label>
+        <label class="provider-card-field">
+          <span class="provider-card-label">Provider type</span>
+          <select id="customProviderType" class="provider-card-input">
+            <option value="openai-compatible">OpenAI-compatible</option>
+          </select>
+        </label>
+        <label class="provider-card-field custom-provider-wide">
+          <span class="provider-card-label">Base URL</span>
+          <input id="customProviderBaseUrl" class="provider-card-input" type="url" placeholder="https://api.example.com/v1" autocomplete="off" inputmode="url">
+        </label>
+        <label class="provider-card-field custom-provider-wide">
+          <span class="provider-card-label">API key</span>
+          <input id="customProviderApiKey" class="provider-card-input" type="password" placeholder="Saved server-side; never echoed back" autocomplete="off">
+        </label>
+        <label class="provider-card-field custom-provider-wide">
+          <span class="provider-card-label">Default model</span>
+          <select id="customProviderModel" class="provider-card-input"></select>
+        </label>
+        <label class="provider-card-field custom-provider-wide">
+          <span class="provider-card-label">Manual model ID</span>
+          <input id="customProviderManualModel" class="provider-card-input" type="text" placeholder="Use when /v1/models is unavailable or incomplete" autocomplete="off">
+        </label>
+      </div>
+      <div class="provider-card-row custom-provider-actions">
+        <button id="customProviderProbeBtn" class="provider-card-btn provider-card-btn-ghost" type="button">Fetch models</button>
+        <button id="customProviderSaveBtn" class="provider-card-btn provider-card-btn-primary" type="button">Save provider</button>
+      </div>
+      <div id="customProviderStatus" class="custom-provider-status custom-provider-status-muted" style="display:none"></div>
+    </div>
+  `;
+  const model=card.querySelector('#customProviderModel');
+  if(model){
+    const empty=document.createElement('option');
+    empty.value='';
+    empty.textContent='Select model...';
+    model.appendChild(empty);
+  }
+  const apiKey=card.querySelector('#customProviderApiKey');
+  const manual=card.querySelector('#customProviderManualModel');
+  if(model&&manual){
+    model.addEventListener('change',()=>{if(model.value) manual.value='';});
+    manual.addEventListener('input',()=>{if(manual.value.trim()) model.value='';});
+  }
+  if(apiKey){
+    apiKey.addEventListener('keydown',e=>{
+      if(e.key==='Enter'){e.preventDefault();_probeCustomProviderModels();}
+    });
+  }
+  const probe=card.querySelector('#customProviderProbeBtn');
+  if(probe) probe.addEventListener('click',_probeCustomProviderModels);
+  const save=card.querySelector('#customProviderSaveBtn');
+  if(save) save.addEventListener('click',_saveCustomProvider);
+  return card;
+}
+
+async function _probeCustomProviderModels(){
+  const name=($('customProviderName')||{}).value||'';
+  const baseUrl=($('customProviderBaseUrl')||{}).value||'';
+  const apiKey=($('customProviderApiKey')||{}).value||'';
+  const providerType=($('customProviderType')||{}).value||'openai-compatible';
+  const btn=$('customProviderProbeBtn');
+  if(!baseUrl.trim()){
+    _setCustomProviderStatus('Base URL is required.', 'error');
+    return;
+  }
+  if(btn){btn.disabled=true;btn.textContent='Fetching...';}
+  _setCustomProviderStatus('Fetching models...', 'muted');
+  try{
+    const result=await api('/api/providers/custom/probe',{method:'POST',body:JSON.stringify({name,base_url:baseUrl,api_key:apiKey,provider_type:providerType}),timeoutMs:12000});
+    if(result&&result.ok){
+      const nameInput=$('customProviderName');
+      if(nameInput&&!nameInput.value.trim()&&result.suggested_name) nameInput.value=result.suggested_name;
+      _customProviderModels=result.models||[];
+      _populateCustomProviderModelSelect(_customProviderModels,'');
+      _setCustomProviderStatus(`${_customProviderModels.length} models loaded from ${result.models_endpoint}.`, 'ok');
+    }else{
+      _customProviderModels=[];
+      _populateCustomProviderModelSelect([], '');
+      const err=result&&result.error;
+      _setCustomProviderStatus(_providerStatusMessage(err&&err.kind,err&&err.message), 'error');
+    }
+  }catch(e){
+    _setCustomProviderStatus(_providerStatusMessage('network',e&&e.message), 'error');
+  }finally{
+    if(btn){btn.disabled=false;btn.textContent='Fetch models';}
+  }
+}
+
+async function _saveCustomProvider(){
+  const name=($('customProviderName')||{}).value||'';
+  const baseUrl=($('customProviderBaseUrl')||{}).value||'';
+  const apiKey=($('customProviderApiKey')||{}).value||'';
+  const providerType=($('customProviderType')||{}).value||'openai-compatible';
+  const selectedModel=($('customProviderModel')||{}).value||'';
+  const manualModel=($('customProviderManualModel')||{}).value||'';
+  const defaultModel=(manualModel||selectedModel||'').trim();
+  const btn=$('customProviderSaveBtn');
+  if(!name.trim()){_setCustomProviderStatus('API name is required.', 'error');return;}
+  if(!baseUrl.trim()){_setCustomProviderStatus('Base URL is required.', 'error');return;}
+  if(!defaultModel){_setCustomProviderStatus('Select a model or enter a manual model ID.', 'error');return;}
+  if(btn){btn.disabled=true;btn.textContent='Saving...';}
+  try{
+    const result=await api('/api/providers/custom',{method:'POST',body:JSON.stringify({
+      name,
+      base_url:baseUrl,
+      api_key:apiKey,
+      provider_type:providerType,
+      default_model:defaultModel,
+      models:_customProviderModels,
+    })});
+    _setCustomProviderStatus(`Saved ${result.display_name||name} with default model ${result.default_model||defaultModel}.`, 'ok');
+    const key=$('customProviderApiKey');
+    if(key) key.value='';
+    _refreshModelDropdownsAfterProviderChange();
+    await loadProvidersPanel();
+  }catch(e){
+    _setCustomProviderStatus('Save failed: '+(e&&e.message?e.message:String(e)), 'error');
+  }finally{
+    if(btn){btn.disabled=false;btn.textContent='Save provider';}
+  }
+}
 
 async function _fetchProviderQuotaStatus(force=false){
   const endpoint=force?`/api/provider/quota?refresh=1&ts=${Date.now()}`:'/api/provider/quota';
@@ -10684,9 +10931,10 @@ async function loadProvidersPanel(){
       list.appendChild(quotaCard);
       renderProviderCostChart(quotaCard); // async, fire-and-forget
     }
+    list.appendChild(_buildCustomProviderConfigCard());
     if(providers.length===0){
-      list.style.display='none';
-      if(empty) empty.style.display='';
+      list.style.display='';
+      if(empty) empty.style.display='none';
       return;
     }
     if(empty) empty.style.display='none';

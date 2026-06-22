@@ -9409,6 +9409,7 @@ from api.workspace import (
     list_authorized_escape_dir,
     dir_signature,
     list_workspace_suggestions,
+    list_workspace_tree,
     read_file_content,
     read_authorized_escape_file_content,
     safe_resolve_ws,
@@ -9461,6 +9462,8 @@ from api.providers import (
     get_provider_quota,
     get_provider_cost_history,
     provider_has_process_wakeup_recovery_credential,
+    probe_custom_provider_models,
+    save_custom_provider,
     set_provider_key,
     remove_provider_key,
 )
@@ -12975,6 +12978,14 @@ def handle_get(handler, parsed) -> bool:
             },
         )
 
+    if parsed.path == "/api/workspace/tree":
+        qs = parse_qs(parsed.query)
+        path = qs.get("path", [""])[0]
+        try:
+            return j(handler, list_workspace_tree(path))
+        except ValueError as exc:
+            return bad(handler, _sanitize_error(exc), status=400)
+
     if parsed.path == "/api/sessions/search":
         return _handle_sessions_search(handler, parsed)
 
@@ -14211,6 +14222,24 @@ def handle_post(handler, parsed) -> bool:
             return j(handler, apply_self_hosted_provider_setup(body))
         except ValueError as exc:
             return bad(handler, str(exc), 400)
+
+    if parsed.path == "/api/providers/custom/probe":
+        return j(
+            handler,
+            probe_custom_provider_models(
+                base_url=body.get("base_url"),
+                api_key=body.get("api_key"),
+                provider_type=body.get("provider_type"),
+            ),
+        )
+
+    if parsed.path == "/api/providers/custom":
+        try:
+            return j(handler, save_custom_provider(body))
+        except ValueError as exc:
+            return bad(handler, _sanitize_error(exc), status=400)
+        except RuntimeError as exc:
+            return bad(handler, _sanitize_error(exc), status=500)
 
     if parsed.path == "/api/models/refresh":
         provider_id = (body.get("provider") or "").strip().lower()

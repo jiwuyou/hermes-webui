@@ -799,6 +799,108 @@ def list_workspace_suggestions(prefix: str = "", limit: int = 12) -> list[str]:
     return suggestions[:limit]
 
 
+def workspace_tree_root() -> Path:
+    """Return the root used by the workspace directory picker.
+
+    On OpenHouse/Termux Ubuntu deployments the effective home is normally
+    ``/root``. Keep this explicit and env-overridable so the browser starts at
+    the place users actually manage projects from, without loosening workspace
+    file APIs outside a user-chosen tree.
+    """
+    raw = os.getenv("HERMES_WEBUI_WORKSPACE_BROWSE_ROOT", "").strip()
+    candidates = [raw] if raw else []
+    candidates.extend(["/root", str(_home_path())])
+    for candidate in candidates:
+        if not candidate:
+            continue
+        try:
+            path = _resolve_path(candidate)
+        except Exception:
+            continue
+        if _workspace_access_error(path) is None:
+            return path
+    return _home_path()
+
+
+def list_workspace_tree(path: str | Path | None = None, *, limit: int = 300) -> dict:
+    """Return one directory level for the workspace picker.
+
+    The endpoint is intentionally directory-only and lazy-loaded: callers pass
+    the currently expanded absolute path and receive immediate child dirs. The
+    path must remain under :func:`workspace_tree_root`.
+    """
+    root = workspace_tree_root()
+    raw = str(path or "").strip()
+    target = root if not raw else _resolve_path(raw)
+    try:
+        target.relative_to(root)
+    except ValueError:
+        raise ValueError(f"Path is outside the workspace browser root: {target}") from None
+    access_error = _workspace_access_error(target)
+    if access_error:
+        raise ValueError(access_error)
+
+    entries: list[dict] = []
+    try:
+        children = sorted(target.iterdir(), key=lambda p: (not p.is_dir(), p.name.lower()))
+    except PermissionError as exc:
+        raise ValueError(f"Cannot access path: {target}. Permission denied ({exc}).") from exc
+    except OSError as exc:
+        raise ValueError(f"Cannot access path: {target}. {exc}.") from exc
+
+    for child in children:
+        if len(entries) >= limit:
+            break
+        try:
+            is_dir = child.is_dir()
+        except OSError:
+            continue
+        if not is_dir:
+            continue
+        resolved_child = _resolve_path(child)
+        if not _is_within(resolved_child, root):
+            continue
+        readable = True
+        has_children = False
+        try:
+            with os.scandir(resolved_child) as scan:
+                for item in scan:
+                    try:
+                        if item.is_dir():
+                            has_children = True
+                            break
+                    except OSError:
+                        continue
+        except PermissionError:
+            readable = False
+        except OSError:
+            readable = False
+        entries.append(
+            {
+                "name": child.name,
+                "path": str(resolved_child),
+                "type": "directory",
+                "has_children": has_children,
+                "readable": readable,
+            }
+        )
+
+    parent = None
+    if target != root:
+        try:
+            target.parent.relative_to(root)
+            parent = str(target.parent)
+        except ValueError:
+            parent = str(root)
+    return {
+        "root": str(root),
+        "path": str(target),
+        "parent": parent,
+        "entries": entries,
+        "truncated": len(entries) >= limit,
+    }
+
+
 def resolve_trusted_workspace(path: str | Path | None = None) -> Path:
     """Resolve and validate a workspace path.
 

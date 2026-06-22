@@ -10,15 +10,18 @@ from __future__ import annotations
 import atexit
 import base64
 import hashlib
+import ipaddress
 import json
 import logging
 import os
 import signal
+import socket
 import subprocess
 import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta, timezone
@@ -37,12 +40,15 @@ from api.config import (
     _coerce_provider_cost_budget,
     _custom_provider_slug_from_name,
     _get_label_for_model,
+    _get_config_path,
+    _load_yaml_config_file,
     _models_from_live_provider_ids,
     _pool_entry_payloads,
     _read_live_provider_model_ids,
     _read_visible_codex_cache_model_ids,
     _save_yaml_config_file,
     _thread_local_env_value,
+    _cfg_lock,
     get_config,
     invalidate_models_cache,
     reload_config,
@@ -55,6 +61,16 @@ from api.plugin_providers import (
 )
 
 logger = logging.getLogger(__name__)
+
+_CUSTOM_PROVIDER_TYPES = frozenset({"openai-compatible", "openai"})
+_CUSTOM_PROVIDER_PROBE_TIMEOUT_SECONDS = 8.0
+_CUSTOM_PROVIDER_MAX_RESPONSE_BYTES = 1_000_000
+_CUSTOM_PROVIDER_ALLOW_PRIVATE_ENV = "HERMES_WEBUI_ALLOW_PRIVATE_PROVIDER_PROBE"
+
+
+class _CustomProviderNoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
 
 
 def _provider_env_var_for(provider_id: str) -> str | None:
@@ -2736,7 +2752,16 @@ def get_providers() -> dict[str, Any]:
             # Collect models from `models` list or `model` single
             cp_models = []
             if isinstance(cp.get("models"), list):
-                cp_models = [{"id": str(m), "label": str(m)} for m in cp["models"]]
+                for item in cp["models"]:
+                    if isinstance(item, dict):
+                        model_id = item.get("id") or item.get("model") or item.get("name")
+                        label = item.get("label") or item.get("name") or model_id
+                    else:
+                        model_id = item
+                        label = item
+                    model_id = str(model_id or "").strip()
+                    if model_id:
+                        cp_models.append({"id": model_id, "label": str(label or model_id)})
             elif cp.get("model"):
                 cp_models = [{"id": cp["model"], "label": cp["model"]}]
             # Check for env var reference (${VAR_NAME} pattern)
@@ -2763,6 +2788,10 @@ def get_providers() -> dict[str, Any]:
                 "key_source": "config_yaml" if cp_has_key else "none",
                 "models": cp_models,
                 "models_total": len(cp_models),
+                "base_url": str(cp.get("base_url") or "").strip(),
+                "provider_type": str(cp.get("provider_type") or "openai-compatible").strip(),
+                "default_model": str(cp.get("model") or "").strip(),
+                "api_key_set": cp_has_key,
             })
 
     # Determine active provider
@@ -2867,6 +2896,355 @@ def remove_provider_key(provider_id: str) -> dict[str, Any]:
         _clean_provider_key_from_config(provider_id)
 
     return result
+
+
+def _normalize_custom_provider_type(value: object) -> str:
+    provider_type = str(value or "openai-compatible").strip().lower()
+    provider_type = provider_type.replace("_", "-")
+    if provider_type not in _CUSTOM_PROVIDER_TYPES:
+        raise ValueError("provider_type must be openai-compatible")
+    return "openai-compatible"
+
+
+def _custom_provider_allow_private_targets() -> bool:
+    raw = os.getenv(_CUSTOM_PROVIDER_ALLOW_PRIVATE_ENV, "").strip().lower()
+    return raw in {"1", "true", "yes", "on"}
+
+
+def _is_blocked_custom_provider_ip(address: str) -> bool:
+    ip = ipaddress.ip_address(address)
+    return (
+        ip.is_loopback
+        or ip.is_link_local
+        or ip.is_private
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def _validate_custom_provider_hostname(parsed: urllib.parse.ParseResult) -> None:
+    host = parsed.hostname
+    if not host:
+        raise ValueError("base_url host is required")
+    if parsed.username or parsed.password:
+        raise ValueError("base_url must not include credentials")
+    if any(ord(ch) < 32 or ch in "/#?@" for ch in host):
+        raise ValueError("base_url host is invalid")
+    if host.lower() == "localhost" or host.lower().endswith(".localhost"):
+        if not _custom_provider_allow_private_targets():
+            raise ValueError(
+                f"base_url resolves to a private or local address; set {_CUSTOM_PROVIDER_ALLOW_PRIVATE_ENV}=1 to allow local model gateways"
+            )
+        return
+
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("base_url port is invalid") from exc
+    if port is None:
+        port = 443 if parsed.scheme == "https" else 80
+    try:
+        direct_ip = ipaddress.ip_address(host.strip("[]"))
+        addresses = [str(direct_ip)]
+    except ValueError:
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except socket.gaierror as exc:
+            raise ValueError(f"base_url host could not be resolved: {host}") from exc
+        addresses = []
+        for info in infos:
+            sockaddr = info[4]
+            if not sockaddr:
+                continue
+            candidate = str(sockaddr[0])
+            if candidate not in addresses:
+                addresses.append(candidate)
+
+    if not addresses:
+        raise ValueError(f"base_url host could not be resolved: {host}")
+    if _custom_provider_allow_private_targets():
+        return
+    blocked = [address for address in addresses if _is_blocked_custom_provider_ip(address)]
+    if blocked:
+        raise ValueError(
+            f"base_url resolves to a private or local address; set {_CUSTOM_PROVIDER_ALLOW_PRIVATE_ENV}=1 to allow local model gateways"
+        )
+
+
+def _normalize_custom_provider_base_url(value: object) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        raise ValueError("base_url is required")
+    parsed = urllib.parse.urlparse(raw if "://" in raw else f"https://{raw}")
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("base_url must be an http(s) URL")
+    _validate_custom_provider_hostname(parsed)
+    return urllib.parse.urlunparse(
+        (parsed.scheme, parsed.netloc, parsed.path.rstrip("/"), "", "", "")
+    ).rstrip("/")
+
+
+def _models_endpoint_for_base_url(base_url: str) -> str:
+    base = str(base_url or "").strip().rstrip("/")
+    if base.endswith("/v1"):
+        return base + "/models"
+    return base + "/v1/models"
+
+
+def _extract_openai_compatible_models(payload: object) -> list[dict[str, str]]:
+    if not isinstance(payload, dict):
+        raise ValueError("model response is not a JSON object")
+    raw_models = payload.get("data")
+    if raw_models is None:
+        raw_models = payload.get("models")
+    if not isinstance(raw_models, list):
+        raise ValueError("model response does not contain a data/models list")
+    models: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for item in raw_models:
+        if isinstance(item, str):
+            model_id = item
+            label = item
+        elif isinstance(item, dict):
+            model_id = item.get("id") or item.get("name") or item.get("model")
+            label = item.get("name") or item.get("label") or item.get("model") or model_id
+        else:
+            continue
+        model_id = str(model_id or "").strip()
+        label = str(label or model_id).strip()
+        if not model_id or model_id in seen:
+            continue
+        seen.add(model_id)
+        models.append({"id": model_id, "label": label})
+    if not models:
+        raise ValueError("model response contained no usable model ids")
+    return models
+
+
+def _suggest_custom_provider_name(base_url: str, payload: object) -> str:
+    if isinstance(payload, dict):
+        for key in ("provider", "provider_name", "name", "display_name"):
+            value = str(payload.get(key) or "").strip()
+            if value:
+                return value[:80]
+    host = urllib.parse.urlparse(base_url).hostname or ""
+    labels = [part for part in host.split(".") if part]
+    while labels and labels[0].lower() in {"api", "gateway", "models", "openai", "www"}:
+        labels.pop(0)
+    if not labels:
+        return "Custom API"
+    return labels[0].replace("-", " ").replace("_", " ").title()[:80]
+
+
+def _open_custom_provider_request(req: urllib.request.Request, *, timeout: float):
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _CustomProviderNoRedirectHandler(),
+    )
+    return opener.open(req, timeout=timeout)
+
+
+def _read_custom_provider_json_response(resp) -> object:
+    payload = resp.read(_CUSTOM_PROVIDER_MAX_RESPONSE_BYTES + 1)
+    if len(payload) > _CUSTOM_PROVIDER_MAX_RESPONSE_BYTES:
+        raise ValueError("model response is too large")
+    return json.loads(payload.decode("utf-8", errors="replace"))
+
+
+def _custom_provider_probe_error(exc: Exception) -> dict[str, Any]:
+    code = getattr(exc, "code", None)
+    if isinstance(exc, ValueError) and "private or local address" in str(exc):
+        return {
+            "kind": "security",
+            "code": None,
+            "message": str(exc),
+        }
+    if code in (401, 403):
+        return {
+            "kind": "auth",
+            "code": int(code),
+            "message": "Authentication failed. Check the API key.",
+        }
+    if code in (404, 405, 406, 415):
+        return {
+            "kind": "incompatible",
+            "code": int(code),
+            "message": f"Models endpoint returned HTTP {code}; check that the Base URL exposes an OpenAI-compatible /v1/models endpoint.",
+        }
+    if isinstance(code, int):
+        return {
+            "kind": "network",
+            "code": int(code),
+            "message": f"Models endpoint returned HTTP {code}.",
+        }
+    if isinstance(exc, (json.JSONDecodeError, ValueError)):
+        return {
+            "kind": "incompatible",
+            "code": None,
+            "message": str(exc) or "Models endpoint is not OpenAI-compatible.",
+        }
+    return {
+        "kind": "network",
+        "code": None,
+        "message": "Network request failed. Check the Base URL and connectivity.",
+    }
+
+
+def probe_custom_provider_models(
+    *,
+    base_url: object,
+    api_key: object = "",
+    provider_type: object = "openai-compatible",
+) -> dict[str, Any]:
+    """Fetch an OpenAI-compatible /v1/models catalog for Settings → Providers."""
+    try:
+        _normalize_custom_provider_type(provider_type)
+        normalized_base_url = _normalize_custom_provider_base_url(base_url)
+        endpoint = _models_endpoint_for_base_url(normalized_base_url)
+    except ValueError as exc:
+        message = str(exc)
+        return {
+            "ok": False,
+            "base_url": str(base_url or "").strip(),
+            "models_endpoint": None,
+            "error": {
+                "kind": "security" if "private or local address" in message else "network",
+                "code": None,
+                "message": message,
+            },
+        }
+    headers = {"User-Agent": "Hermes-WebUI/1.0"}
+    key = str(api_key or "").strip()
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    try:
+        req = urllib.request.Request(endpoint, method="GET", headers=headers)
+        with _open_custom_provider_request(
+            req,
+            timeout=_CUSTOM_PROVIDER_PROBE_TIMEOUT_SECONDS,
+        ) as resp:
+            payload = _read_custom_provider_json_response(resp)
+        return {
+            "ok": True,
+            "base_url": normalized_base_url,
+            "models_endpoint": endpoint,
+            "suggested_name": _suggest_custom_provider_name(normalized_base_url, payload),
+            "models": _extract_openai_compatible_models(payload),
+        }
+    except urllib.error.HTTPError as exc:
+        return {
+            "ok": False,
+            "base_url": normalized_base_url,
+            "models_endpoint": endpoint,
+            "error": _custom_provider_probe_error(exc),
+        }
+    except Exception as exc:
+        logger.debug("Custom provider model probe failed for %s", endpoint, exc_info=True)
+        return {
+            "ok": False,
+            "base_url": normalized_base_url,
+            "models_endpoint": endpoint,
+            "error": _custom_provider_probe_error(exc),
+        }
+
+
+def _sanitize_custom_provider_models(models: object) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    if not isinstance(models, list):
+        return result
+    for item in models:
+        if isinstance(item, dict):
+            model_id = item.get("id") or item.get("name") or item.get("model")
+        else:
+            model_id = item
+        model_id = str(model_id or "").strip()
+        if not model_id or model_id in seen:
+            continue
+        seen.add(model_id)
+        result.append(model_id)
+    return result[:500]
+
+
+def save_custom_provider(body: dict[str, Any]) -> dict[str, Any]:
+    """Upsert a custom OpenAI-compatible provider and make it the active default."""
+    name = str(body.get("name") or body.get("api_name") or "").strip()
+    if not name:
+        raise ValueError("name is required")
+    provider_id = _custom_provider_slug_from_name(name)
+    if not provider_id:
+        raise ValueError("name must contain at least one letter or number")
+    provider_type = _normalize_custom_provider_type(body.get("provider_type"))
+    base_url = _normalize_custom_provider_base_url(body.get("base_url"))
+    api_key = str(body.get("api_key") or "").strip()
+    default_model = str(body.get("default_model") or body.get("model") or "").strip()
+    models = _sanitize_custom_provider_models(body.get("models"))
+    if default_model and default_model not in models:
+        models.insert(0, default_model)
+    if not default_model and models:
+        default_model = models[0]
+    if not default_model:
+        raise ValueError("default_model is required")
+
+    config_path = _get_config_path()
+    with _cfg_lock:
+        config_data = _load_yaml_config_file(config_path)
+        custom_providers = config_data.get("custom_providers")
+        if not isinstance(custom_providers, list):
+            custom_providers = []
+        next_entry = {
+            "name": name,
+            "provider_type": provider_type,
+            "base_url": base_url,
+            "model": default_model,
+            "models": models,
+        }
+        if api_key:
+            next_entry["api_key"] = api_key
+
+        updated = False
+        for idx, entry in enumerate(custom_providers):
+            if not isinstance(entry, dict):
+                continue
+            existing_id = _custom_provider_slug_from_name(entry.get("name"))
+            if existing_id == provider_id:
+                if not api_key and entry.get("api_key"):
+                    next_entry["api_key"] = entry.get("api_key")
+                custom_providers[idx] = next_entry
+                updated = True
+                break
+        if not updated:
+            custom_providers.append(next_entry)
+        config_data["custom_providers"] = custom_providers
+
+        model_cfg = config_data.get("model")
+        if not isinstance(model_cfg, dict):
+            model_cfg = {}
+        model_cfg["provider"] = provider_id
+        model_cfg["default"] = default_model
+        model_cfg["base_url"] = base_url
+        if api_key:
+            model_cfg["api_key"] = api_key
+        elif next_entry.get("api_key"):
+            model_cfg["api_key"] = next_entry["api_key"]
+        else:
+            model_cfg.pop("api_key", None)
+        config_data["model"] = model_cfg
+
+        _save_yaml_config_file(config_path, config_data)
+
+    reload_config()
+    invalidate_models_cache()
+    return {
+        "ok": True,
+        "provider": provider_id,
+        "display_name": name,
+        "base_url": base_url,
+        "default_model": default_model,
+        "models": [{"id": mid, "label": mid} for mid in models],
+        "api_key_set": bool(next_entry.get("api_key")),
+    }
 
 
 def _clean_provider_key_from_config(provider_id: str) -> None:
