@@ -6552,6 +6552,7 @@ from api.workspace import (
     list_dir,
     dir_signature,
     list_workspace_suggestions,
+    list_workspace_tree,
     read_file_content,
     safe_resolve_ws,
     resolve_trusted_workspace,
@@ -6592,7 +6593,15 @@ from api.run_journal import (
     stale_interrupted_event,
 )
 from api.todo_state import attach_todo_state
-from api.providers import get_providers, get_provider_quota, get_provider_cost_history, set_provider_key, remove_provider_key
+from api.providers import (
+    get_providers,
+    get_provider_quota,
+    get_provider_cost_history,
+    probe_custom_provider_models,
+    save_custom_provider,
+    set_provider_key,
+    remove_provider_key,
+)
 from api.onboarding import (
     apply_onboarding_setup,
     get_onboarding_status,
@@ -9749,6 +9758,14 @@ def handle_get(handler, parsed) -> bool:
             },
         )
 
+    if parsed.path == "/api/workspace/tree":
+        qs = parse_qs(parsed.query)
+        path = qs.get("path", [""])[0]
+        try:
+            return j(handler, list_workspace_tree(path))
+        except ValueError as exc:
+            return bad(handler, _sanitize_error(exc), status=400)
+
     if parsed.path == "/api/sessions/search":
         return _handle_sessions_search(handler, parsed)
 
@@ -10679,6 +10696,24 @@ def handle_post(handler, parsed) -> bool:
         if not result.get("ok"):
             return bad(handler, result.get("error", "Unknown error"))
         return j(handler, result)
+
+    if parsed.path == "/api/providers/custom/probe":
+        return j(
+            handler,
+            probe_custom_provider_models(
+                base_url=body.get("base_url"),
+                api_key=body.get("api_key"),
+                provider_type=body.get("provider_type"),
+            ),
+        )
+
+    if parsed.path == "/api/providers/custom":
+        try:
+            return j(handler, save_custom_provider(body))
+        except ValueError as exc:
+            return bad(handler, str(exc), status=400)
+        except RuntimeError as exc:
+            return bad(handler, str(exc), status=500)
 
     if parsed.path == "/api/models/refresh":
         provider_id = (body.get("provider") or "").strip().lower()
