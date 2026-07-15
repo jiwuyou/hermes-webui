@@ -1817,7 +1817,7 @@ function _normalizeAppearance(theme,skin){
   const rawTheme=typeof theme==='string'?theme.trim().toLowerCase():'';
   const rawSkin=typeof skin==='string'?skin.trim().toLowerCase():'';
   const legacy=_LEGACY_THEME_MAP[rawTheme];
-  const nextTheme=legacy?legacy.theme:(_VALID_THEMES.has(rawTheme)?rawTheme:'dark');
+  const nextTheme=legacy?legacy.theme:(_VALID_THEMES.has(rawTheme)?rawTheme:'light');
   const nextSkin=_VALID_SKINS.has(rawSkin)?rawSkin:(legacy?legacy.skin:'default');
   return {theme:nextTheme,skin:nextSkin};
 }
@@ -2164,7 +2164,7 @@ window._applyTitlebarProfileVisibility=_applyTitlebarProfileVisibility;
     // in sync without ever clobbering the user's chosen theme/skin.
     //
     // Caveat: the pre-paint inline script in index.html normalises empty
-    // localStorage into 'dark'/'default' BEFORE this code runs, so a truly
+    // localStorage into 'light'/'default' BEFORE this code runs, so a truly
     // empty (new-browser) state is indistinguishable from a user who chose
     // the defaults.  To avoid blocking server→client sync on first visit we
     // only let localStorage override the server when it carries an explicit
@@ -2196,7 +2196,7 @@ window._applyTitlebarProfileVisibility=_applyTitlebarProfileVisibility;
     if(typeof setLocale==='function'){
       const _lang=typeof resolvePreferredLocale==='function'
         ? resolvePreferredLocale(s.language, localStorage.getItem('hermes-lang'))
-        : (s.language || localStorage.getItem('hermes-lang') || 'en');
+        : (s.language || localStorage.getItem('hermes-lang') || 'zh');
       setLocale(_lang);
       if(typeof applyLocaleToDOM==='function')applyLocaleToDOM();
     }
@@ -2238,7 +2238,7 @@ window._applyTitlebarProfileVisibility=_applyTitlebarProfileVisibility;
     if(typeof setLocale==='function'){
       const _lang=typeof resolvePreferredLocale==='function'
         ? resolvePreferredLocale(null, localStorage.getItem('hermes-lang'))
-        : (localStorage.getItem('hermes-lang') || 'en');
+        : (localStorage.getItem('hermes-lang') || 'zh');
       setLocale(_lang);
       if(typeof applyLocaleToDOM==='function')applyLocaleToDOM();
     }
