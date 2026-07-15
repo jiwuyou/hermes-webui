@@ -8963,7 +8963,7 @@ _SETTINGS_DEFAULTS = {
     "voice_continuous": False,
     "voice_silence_ms": 1800,
     "raw_audio_mode": False,
-    "theme": "dark",  # light | dark | system
+    "theme": "light",  # light | dark | system
     "skin": "default",  # accent color skin: default | ares | mono | graphite | slate | poseidon | sisyphus | charizard | sienna | catppuccin | nous
     "font_size": "default",  # small | default | large | xlarge
     "session_jump_buttons": False,  # show Start/End transcript jump pills
@@ -9001,7 +9001,7 @@ _SETTINGS_DEFAULTS = {
     "hidden_tabs": [],  # sidebar tab panel names hidden by user (e.g. ["tasks","kanban"]); chat and settings are always visible
     "tab_order": [],  # user-defined sidebar/rail tab order for reorderable tabs; chat/settings stay fixed
     "composer_control_order": [],  # user-defined composer footer control order; invalid/duplicate keys are ignored
-    "language": "en",  # UI locale code; must match a key in static/i18n.js LOCALES
+    "language": "zh",  # UI locale code; must match a key in static/i18n.js LOCALES
     "bot_name": os.getenv(
         "HERMES_WEBUI_BOT_NAME", "Hermes"
     ),  # display name for the assistant
@@ -9101,8 +9101,8 @@ def _normalize_appearance(theme, skin) -> tuple[str, str]:
     elif raw_theme in _SETTINGS_THEME_VALUES:
         next_theme, legacy_skin = raw_theme, "default"
     else:
-        # Unknown themes used to exist; default to dark so upgrades stay visually stable.
-        next_theme, legacy_skin = "dark", "default"
+        # Unknown themes used to exist; default to the first-install light theme.
+        next_theme, legacy_skin = "light", "default"
     next_skin = (
         raw_skin
         if raw_skin in _SETTINGS_SKIN_VALUES
